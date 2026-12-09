@@ -1,756 +1,396 @@
-import os
-import re
-import csv
-import io
-import json
-import hmac
-import secrets
-import logging
-from datetime import timedelta
-from functools import wraps
-from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
-from flask import Flask, render_template, request, redirect, url_for, session, abort, g, render_template_string, jsonify
-from flask_sqlalchemy import SQLAlchemy
-from flask_mail import Mail
-from werkzeug.security import generate_password_hash, check_password_hash
-from werkzeug.middleware.proxy_fix import ProxyFix
-import markupsafe
-from sqlalchemy import UniqueConstraint
-from google import genai
-
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("sansale247")
-
-IS_PROD = bool(os.environ.get('RENDER')) or os.environ.get('APP_ENV') == 'production'
-
-app = Flask(__name__)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-
-_secret = os.environ.get('SECRET_KEY')
-if not _secret:
-    if IS_PROD:
-        raise RuntimeError("Thieu SECRET_KEY tren Render.")
-    _secret = secrets.token_hex(32)
-app.secret_key = _secret
-
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE='Lax',
-    SESSION_COOKIE_SECURE=IS_PROD,
-    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
-    MAX_CONTENT_LENGTH=25 * 1024 * 1024,
-    SQLALCHEMY_TRACK_MODIFICATIONS=False,
-)
-
-db_url = os.environ.get('DATABASE_URL')
-if db_url:
-    if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql://", 1)
-    app.config['SQLALCHEMY_DATABASE_URI'] = db_url
-else:
-    basedir = os.path.abspath(os.path.dirname(__file__))
-    app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(basedir, 'sansale247.db')
-
-app.config['MAIL_SERVER'] = 'smtp.gmail.com'
-app.config['MAIL_PORT'] = 587
-app.config['MAIL_USE_TLS'] = True
-app.config['MAIL_USERNAME'] = os.environ.get('MAIL_USERNAME')
-app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD')
-app.config['MAIL_DEFAULT_SENDER'] = app.config['MAIL_USERNAME']
-mail = Mail(app)
-
-# Cấu hình Gemini AI (Lấy GEMINI_API_KEY từ biến môi trường trên Render)
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-AI_MODEL = "gemini-2.5-flash"
-
-UPLOAD_FOLDER = os.path.join(app.root_path, 'static', 'uploads')
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-ALLOWED_EXT = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
-
-db = SQLAlchemy(app)
-
-DEFAULT_AVATAR = "https://cdn-icons-png.flaticon.com/512/847/847969.png"
-DEFAULT_DEAL_IMAGE = "https://cdn-icons-png.flaticon.com/512/3523/3523063.png"
-BRAND_AUTHOR = "San Sale 247"
-USERNAME_RE = re.compile(r'^[A-Za-z0-9_.]{3,30}$')
-
-CATEGORIES = [
-    "Tất cả",
-    "Công nghệ & Điện tử",
-    "Thời trang & Mỹ phẩm",
-    "Gia dụng",
-    "Mã giảm giá & Voucher",
-]
-
-AFF_SUB_ID = os.environ.get('AFF_SUB_ID', 'sansale247')
-
-
-class User(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    username = db.Column(db.String(100), unique=True, nullable=False)
-    email = db.Column(db.String(120), unique=True, nullable=True)
-    password = db.Column(db.String(200), nullable=True)
-    full_name = db.Column(db.String(100), nullable=True)
-    avatar = db.Column(db.String(500), default=DEFAULT_AVATAR)
-    role = db.Column(db.String(20), default="user")
-
-
-class Food(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(200), nullable=False)
-    category = db.Column(db.String(100), default="Công nghệ & Điện tử")
-    time = db.Column(db.String(50), default="Hôm nay")
-    servings = db.Column(db.String(50), default="Shopee / Lazada")
-    difficulty = db.Column(db.String(50), default="Hot Deal")
-    image = db.Column(db.String(500), nullable=False)
-    aff_link = db.Column(db.String(1000), default="https://shopee.vn")
-    price = db.Column(db.String(50), default="Liên hệ")
-    old_price = db.Column(db.String(50), default="")
-    discount = db.Column(db.String(20), default="")
-    sold = db.Column(db.String(50), default="Deal Hot")
-    ingredients = db.Column(db.Text, nullable=False, default="")
-    status = db.Column(db.String(20), default="approved")
-    author_name = db.Column(db.String(100), default=BRAND_AUTHOR)
-    author_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
-    clicks = db.Column(db.Integer, default=0)
-
-
-class RecipeStep(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    food_id = db.Column(db.Integer, db.ForeignKey('food.id'), nullable=False)
-    step_number = db.Column(db.Integer, nullable=False)
-    description = db.Column(db.Text, nullable=False)
-    image_url = db.Column(db.String(500), nullable=True)
-
-
-class Like(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    food_id = db.Column(db.Integer, db.ForeignKey('food.id'), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
-
-
-class Favorite(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    food_id = db.Column(db.Integer, db.ForeignKey('food.id'), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
-    __table_args__ = (UniqueConstraint('user_id', 'food_id', name='uq_favorite_user_food'),)
-
-
-class Comment(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    food_id = db.Column(db.Integer, db.ForeignKey('food.id'), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
-    user_name = db.Column(db.String(100), nullable=False)
-    user_avatar = db.Column(db.String(500), nullable=False)
-    content = db.Column(db.Text, nullable=False)
-    rating = db.Column(db.Integer, nullable=True)
-
-
-@app.template_filter('nl2br')
-def nl2br_filter(s):
-    if not s:
-        return ""
-    return markupsafe.Markup(str(markupsafe.escape(s)).replace('\n', '<br>\n'))
-
-
-def csrf_token():
-    if '_csrf' not in session:
-        session['_csrf'] = secrets.token_hex(32)
-    return session['_csrf']
-
-
-app.jinja_env.globals['csrf_token'] = csrf_token
-
-
-@app.before_request
-def csrf_protect():
-    # Bỏ qua kiểm tra CSRF form cho các API JSON public của AI (nếu gọi từ fetch)
-    if request.path in ('/api/ai-search', '/api/ai-chat'):
-        return
-    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
-        exp = session.get('_csrf')
-        sent = request.form.get('csrf_token') or request.headers.get('X-CSRFToken')
-        if not exp or not sent or not hmac.compare_digest(exp, sent):
-            abort(400)
-
-
-@app.after_request
-def security_headers(resp):
-    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
-    resp.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
-    resp.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
-    return resp
-
-
-def get_current_user():
-    if 'current_user' not in g:
-        uid = session.get('user_id')
-        g.current_user = User.query.get(uid) if uid else None
-    return g.current_user
-
-
-@app.before_request
-def load_user():
-    if session.get('user_id'):
-        u = get_current_user()
-        if not u:
-            session.clear()
-
-
-@app.context_processor
-def inject_user():
-    return {'current_user': get_current_user()}
-
-
-def login_required(view):
-    @wraps(view)
-    def wrapped(*a, **k):
-        if not get_current_user():
-            return redirect(url_for('login'))
-        return view(*a, **k)
-    return wrapped
-
-
-def admin_required(view):
-    @wraps(view)
-    def wrapped(*a, **k):
-        u = get_current_user()
-        if not u or u.role != 'admin':
-            return redirect(url_for('login') + '?next=' + request.path)
-        return view(*a, **k)
-    return wrapped
-
-
-def normalize_category(cat_str):
-    c = re.sub(r'\s+', ' ', str(cat_str or '').strip())
-    if not c:
-        return "Công nghệ & Điện tử"
-    low = c.lower()
-    if low in ("tất cả", "all"):
-        return "Tất cả"
-    if any(k in low for k in ("công nghệ", "điện tử", "tai nghe", "sạc", "điện thoại", "laptop")):
-        return "Công nghệ & Điện tử"
-    if any(k in low for k in ("thời trang", "mỹ phẩm", "làm đẹp", "áo", "váy", "giày")):
-        return "Thời trang & Mỹ phẩm"
-    if any(k in low for k in ("gia dụng", "nhà cửa", "bếp", "nồi", "đời sống")):
-        return "Gia dụng"
-    if any(k in low for k in ("mã", "voucher", "giảm giá", "coupon")):
-        return "Mã giảm giá & Voucher"
-    return c if c in CATEGORIES else "Công nghệ & Điện tử"
-
-
-def build_aff_url(raw_url, sub_id=None):
-    url = (raw_url or "").strip()
-    if not url:
-        return "https://shopee.vn"
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
-    parsed = urlparse(url)
-    host = (parsed.netloc or "").lower()
-    if not any(domain in host for domain in ("shopee", "lazada", "s.shopee.vn", "involvey", "goeco", "atplink", "shorten")):
-        return url
-    query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    tag = (sub_id or AFF_SUB_ID or "sansale247").strip()
-    if tag and "sub_id1" not in query_params and "utm_source" not in query_params:
-        query_params["sub_id1"] = tag
-        query_params["utm_source"] = tag
-    new_query = urlencode(query_params)
-    return urlunparse(parsed._replace(query=new_query))
-
-
-def extract_voucher_code(deal):
-    text = f"{deal.ingredients or ''} {deal.difficulty or ''}"
-    m = re.search(r'(?:mã|code|voucher)\s*[:\-]?\s*([A-Z0-9_-]{4,24})', text, flags=re.IGNORECASE)
-    return m.group(1).upper() if m else ""
-
-
-def build_social_caption(deal, aff_url):
-    code = extract_voucher_code(deal)
-    lines = [
-        f"🔥 {deal.name}",
-        f"💰 Giá săn sale: {deal.price}" + (f" (Giá gốc: {deal.old_price})" if deal.old_price else ""),
-    ]
-    if deal.discount:
-        lines.append(f"📉 Giảm sâu: {deal.discount}")
-    if code:
-        lines.append(f"🎟️ Nhập mã: {code}")
-    lines.append(f"🛒 Link chốt deal: {aff_url}")
-    return "\n".join(lines)
-
-
-def serialize_deal(r):
-    plat = "lazada" if "lazada" in (r.aff_link or "").lower() or "lazada" in (r.servings or "").lower() else "shopee"
-    aff_url = build_aff_url(r.aff_link, sub_id=f"{AFF_SUB_ID}_deal{r.id}")
-    return {
-        "id": r.id,
-        "title": r.name,
-        "category": r.category,
-        "sale_price": r.price,
-        "original_price": r.old_price,
-        "discount": (r.discount or "").replace("-", "").replace("%", "").strip(),
-        "sold_text": r.sold,
-        "platform": plat,
-        "image_url": r.image or DEFAULT_DEAL_IMAGE,
-        "voucher_code": extract_voucher_code(r),
-        "aff_url": aff_url,
-        "social_caption": build_social_caption(r, aff_url),
-        "is_hot": bool((r.clicks or 0) >= 5 or "hot" in (r.difficulty or "").lower()),
-        "clicks": r.clicks or 0,
-    }
-
-
-def ai_smart_filter_deals(user_query, all_deals):
-    """Dùng Gemini AI lọc và xếp hạng deal theo ngữ cảnh/nhu cầu người dùng."""
-    if not ai_client or not user_query or not all_deals:
-        return None, ""
-    catalog = [
-        {
-            "id": d.id,
-            "name": d.name,
-            "category": d.category,
-            "price": d.price,
-            "discount": d.discount,
-            "platform": d.servings,
-            "note": (d.ingredients or "")[:120],
-        }
-        for d in all_deals[:80]
-    ]
-    prompt = f"""Bạn là trợ lý tìm kiếm thông minh của trang Săn Sale 247.
-Nhu cầu tìm kiếm của khách: "{user_query}"
-
-Danh sách deal hiện có (JSON):
-{json.dumps(catalog, ensure_ascii=False)}
-
-Hãy phân tích nhu cầu của khách (tên sản phẩm, công dụng, tầm giá, danh mục, sàn Shopee/Lazada...) và chọn ra các deal phù hợp nhất.
-Trả về ĐÚNG định dạng JSON sau (không thêm markdown ```json):
-{{"ids": [danh sách id số nguyên sắp xếp theo độ phù hợp giảm dần], "reason": "1 câu ngắn gọn giải thích gợi ý cho khách bằng tiếng Việt thân thiện"}}"""
-    try:
-        resp = ai_client.models.generate_content(
-            model=AI_MODEL,
-            contents=prompt,
-        )
-        raw = (resp.text or "").strip()
-        raw = re.sub(r'^```(?:json)?|```$', '', raw).strip()
-        data = json.loads(raw)
-        ids = [int(i) for i in data.get("ids", []) if isinstance(i, (int, str)) and str(i).isdigit()]
-        reason = str(data.get("reason", "")).strip()
-        return ids, reason
-    except Exception as e:
-        log.warning("AI search error: %s", e)
-        return None, ""
-
-
-@app.route("/go/<int:deal_id>")
-def go_deal(deal_id):
-    deal = Food.query.get_or_404(deal_id)
-    deal.clicks = (deal.clicks or 0) + 1
-    db.session.commit()
-    target_url = build_aff_url(deal.aff_link, sub_id=f"{AFF_SUB_ID}_deal{deal.id}")
-    return redirect(target_url, code=302)
-
-
-@app.route("/deal/<int:deal_id>")
-def deal_detail(deal_id):
-    deal = Food.query.get_or_404(deal_id)
-    plat = "lazada" if "lazada" in (deal.aff_link or "").lower() or "lazada" in (deal.servings or "").lower() else "shopee"
-    aff_url = build_aff_url(deal.aff_link, sub_id=f"{AFF_SUB_ID}_detail{deal.id}")
-    code = extract_voucher_code(deal)
-    caption = build_social_caption(deal, aff_url)
-    related = (
-        Food.query.filter(Food.status == "approved", Food.id != deal.id, Food.category == deal.category)
-        .order_by(Food.clicks.desc(), Food.id.desc())
-        .limit(6)
-        .all()
-    )
-    return render_template_string("""
 <!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{{ deal.name }} - {{ deal.price }} | Săn Sale 247</title>
+  <title>Săn Sale 247 - Deal Hot Shopee &amp; Lazada Mỗi Ngày</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
   <style>
-    body{font-family:'Segoe UI',sans-serif;background:#f4f6f8;margin:0;padding:20px;color:#222}
-    .box{max-width:780px;margin:0 auto;background:#fff;border-radius:14px;padding:22px;box-shadow:0 4px 16px rgba(0,0,0,0.06)}
-    .top-row{display:flex;gap:20px;flex-wrap:wrap}
-    .top-row img{width:240px;height:240px;object-fit:cover;border-radius:10px;background:#fafafa}
-    .info{flex:1;min-width:240px}
-    .price{font-size:24px;font-weight:900;color:#ee4d2d}
-    .old{text-decoration:line-through;color:#888;margin-left:8px}
-    .btn-buy{display:inline-block;margin-top:14px;background:linear-gradient(135deg,#ee4d2d,#ff6a00);color:#fff;text-decoration:none;padding:12px 22px;border-radius:10px;font-weight:800}
-    .voucher{margin-top:10px;background:#fff7e6;border:1px dashed #ffa940;color:#d46b08;padding:8px 12px;border-radius:8px;font-weight:700}
-    .rel-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;margin-top:14px}
-    .rel-card{border:1px solid #eee;border-radius:10px;padding:10px;text-decoration:none;color:#222;display:block}
-    .rel-card img{width:100%;height:110px;object-fit:cover;border-radius:6px}
+    *{box-sizing:border-box;margin:0;padding:0;font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif}
+    body{background:#f4f6f8;color:#222;padding-bottom:84px}
+    .header{background:linear-gradient(135deg, #ee4d2d, #ff7337);color:#fff;padding:14px 0;box-shadow:0 4px 12px rgba(238,77,45,0.2);position:sticky;top:0;z-index:100}
+    .header-container{max-width:1200px;margin:0 auto;padding:0 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
+    .logo{font-size:22px;font-weight:900;color:#fff;text-decoration:none;display:flex;align-items:center;gap:6px}
+    .logo span{background:#fff;color:#ee4d2d;padding:2px 8px;border-radius:6px}
+    .nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .nav a{color:#fff;text-decoration:none;padding:7px 14px;border-radius:20px;font-weight:600;font-size:13px;background:rgba(255,255,255,0.16);transition:0.2s}
+    .nav a:hover, .nav a.active{background:#fff;color:#ee4d2d}
+    .admin-menu-btn{background:rgba(0,0,0,0.22);color:#fff;width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;text-decoration:none;font-size:15px;transition:0.2s}
+    .admin-menu-btn:hover{background:rgba(0,0,0,0.45)}
+    .container{max-width:1200px;margin:20px auto;padding:0 20px}
+
+    /* BANNER */
+    .promo-banner{background:linear-gradient(135deg, #d70018, #ff6a00);border-radius:16px;padding:22px 25px;color:#fff;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;box-shadow:0 6px 20px rgba(215,0,24,0.2);gap:15px}
+    .banner-content h2{font-size:24px;font-weight:900;margin-bottom:6px;text-transform:uppercase;letter-spacing:0.5px}
+    .banner-content p{font-size:14px;opacity:0.95;line-height:1.4}
+    .banner-badge{background:#ffe14d;color:#c80000;font-weight:900;padding:10px 18px;border-radius:14px;font-size:15px;text-align:center;flex-shrink:0;box-shadow:0 4px 10px rgba(0,0,0,0.15)}
+
+    /* FLASH SALE */
+    .flash-bar{background:#fff2f0;border:1px solid #ffccc7;color:#cf1322;border-radius:12px;padding:11px 16px;margin-bottom:18px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;font-size:13px;font-weight:700}
+    .countdown-box{display:flex;align-items:center;gap:6px}
+    .countdown-box span.time-unit{background:#cf1322;color:#fff;padding:3px 7px;border-radius:6px;font-weight:800;min-width:28px;text-align:center}
+
+    /* SEARCH & FILTER */
+    .search-box-wrap{background:#fff;border-radius:16px;padding:18px;box-shadow:0 2px 12px rgba(0,0,0,0.04);margin-bottom:20px}
+    .search-form{display:flex;gap:10px;flex-wrap:wrap}
+    .search-form input{flex:1;min-width:220px;border:2px solid #ececec;border-radius:12px;padding:11px 16px;font-size:15px;outline:none;transition:0.2s}
+    .search-form input:focus{border-color:#ee4d2d}
+    .btn-search{background:#ee4d2d;color:#fff;border:none;padding:0 20px;height:44px;border-radius:12px;font-weight:700;cursor:pointer;font-size:14px;transition:0.2s;display:inline-flex;align-items:center;gap:6px}
+    .btn-search:hover{background:#d63e20}
+    .btn-ai-search{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;border:none;padding:0 18px;height:44px;border-radius:12px;font-weight:700;cursor:pointer;font-size:14px;transition:0.2s;display:inline-flex;align-items:center;gap:6px}
+    .btn-ai-search:hover{filter:brightness(0.95)}
+    .btn-reset{background:#f3f4f6;color:#374151;border:1px solid #e5e7eb;padding:0 14px;height:44px;border-radius:12px;font-weight:600;cursor:pointer;font-size:13px;text-decoration:none;display:inline-flex;align-items:center;gap:5px}
+    .ai-reason-box{margin-top:12px;background:#f5f3ff;border:1px solid #ddd6fe;color:#4c1d95;padding:10px 14px;border-radius:10px;font-size:13.5px;display:none;align-items:center;gap:8px}
+    .ai-reason-box.show{display:flex}
+    .filter-row{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;padding-top:12px}
+    .categories{display:flex;gap:8px;overflow-x:auto;padding-bottom:2px}
+    .cat-item{color:#444;text-decoration:none;padding:7px 15px;background:#f5f6f8;border-radius:20px;font-size:13px;font-weight:600;white-space:nowrap;border:1px solid #e6e8ec;transition:0.2s}
+    .cat-item.on, .cat-item:hover{background:#fff1f0;color:#ee4d2d;border-color:#ffa39e}
+    .price-pills{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+    .price-pill{font-size:12px;font-weight:600;color:#555;background:#f9fafb;border:1px solid #e5e7eb;border-radius:16px;padding:5px 12px;text-decoration:none}
+    .price-pill.on, .price-pill:hover{background:#eef2ff;color:#4f46e5;border-color:#c7d2fe}
+
+    /* GRID */
+    .grid{display:grid;grid-template-columns:repeat(auto-fill, minmax(230px, 1fr));gap:16px}
+    .product-card{background:#fff;border-radius:12px;overflow:hidden;border:1px solid #eaeaea;display:flex;flex-direction:column;position:relative;box-shadow:0 2px 8px rgba(0,0,0,0.03);transition:0.2s}
+    .product-card:hover{transform:translateY(-3px);box-shadow:0 8px 20px rgba(0,0,0,0.08);border-color:#ffd0c7}
+    .img-wrap{position:relative;height:185px;background:#fafafa;overflow:hidden;display:flex;align-items:center;justify-content:center}
+    .img-wrap img{width:100%;height:100%;object-fit:cover;transition:0.3s}
+    .product-card:hover .img-wrap img{transform:scale(1.03)}
+    .badge-discount{position:absolute;top:8px;right:8px;background:#ff2a2a;color:#fff;font-weight:800;font-size:11px;padding:3px 8px;border-radius:6px;box-shadow:0 2px 6px rgba(255,42,42,0.3)}
+    .badge-hot{position:absolute;top:8px;left:8px;background:rgba(0,0,0,0.65);color:#ffe14d;font-weight:700;font-size:10px;padding:3px 7px;border-radius:6px}
+    .card-body{padding:12px;display:flex;flex-direction:column;flex:1}
+    .product-title{font-size:13.5px;height:38px;overflow:hidden;line-height:1.4;color:#222;margin-bottom:8px;font-weight:600;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+    .price-section{display:flex;align-items:baseline;gap:7px;margin-bottom:8px;flex-wrap:wrap}
+    .current-price{color:#ee4d2d;font-weight:900;font-size:16.5px}
+    .original-price{color:#999;font-size:12px;text-decoration:line-through}
+    .meta-row{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px}
+    .sold-count{font-size:11px;color:#666;background:#f5f6f8;padding:3px 8px;border-radius:999px;font-weight:600}
+    .voucher-tag{display:inline-flex;align-items:center;gap:5px;background:#fff7e6;color:#d46b08;border:1px dashed #ffa940;font-size:11px;font-weight:700;padding:4px 8px;border-radius:6px;margin-bottom:10px}
+    .card-actions{margin-top:auto;display:flex;gap:6px}
+    .btn-buy{flex:1;background:linear-gradient(135deg,#ee4d2d,#ff6a00);color:#fff;text-decoration:none;text-align:center;padding:9px 10px;border-radius:8px;font-size:12.5px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;gap:5px;transition:0.2s}
+    .btn-buy:hover{filter:brightness(0.95)}
+    .btn-icon{border:1px solid #ffd8bf;background:#fff7f2;color:#ee4d2d;border-radius:8px;padding:0 10px;cursor:pointer;font-size:12px;font-weight:700;transition:0.2s}
+    .btn-icon:hover{background:#ee4d2d;color:#fff}
+
+    /* CHATBOT AI */
+    .ai-fab{position:fixed;bottom:22px;right:22px;width:56px;height:56px;border-radius:50%;background:linear-gradient(135deg,#6366f1,#ee4d2d);color:#fff;border:none;box-shadow:0 8px 24px rgba(0,0,0,0.22);font-size:22px;cursor:pointer;z-index:1000;display:flex;align-items:center;justify-content:center;transition:transform 0.2s}
+    .ai-fab:hover{transform:scale(1.06)}
+    .ai-chat-panel{position:fixed;bottom:90px;right:22px;width:365px;max-width:calc(100vw - 32px);background:#fff;border-radius:16px;box-shadow:0 12px 32px rgba(0,0,0,0.18);border:1px solid #ececec;overflow:hidden;z-index:1000;display:none;flex-direction:column}
+    .ai-chat-panel.open{display:flex}
+    .ai-chat-header{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;padding:12px 16px;font-weight:700;font-size:14px;display:flex;justify-content:space-between;align-items:center}
+    .ai-quick-prompts{display:flex;gap:6px;flex-wrap:wrap;padding:8px 12px;background:#f5f3ff;border-bottom:1px solid #e9d5ff}
+    .ai-quick-btn{background:#fff;color:#4f46e5;border:1px solid #c7d2fe;border-radius:12px;padding:4px 9px;font-size:11.5px;font-weight:600;cursor:pointer}
+    .ai-quick-btn:hover{background:#4f46e5;color:#fff}
+    .ai-chat-body{padding:12px;height:255px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;background:#f9fafb;font-size:13px}
+    .ai-msg{padding:9px 12px;border-radius:12px;max-width:86%;line-height:1.45;white-space:pre-line}
+    .ai-msg.bot{background:#eef2ff;color:#1e1b4b;align-self:flex-start;border-bottom-left-radius:4px}
+    .ai-msg.user{background:#ee4d2d;color:#fff;align-self:flex-end;border-bottom-right-radius:4px}
+    .ai-chat-form{display:flex;border-top:1px solid #eee;background:#fff;padding:8px;gap:6px}
+    .ai-chat-form input{flex:1;border:1px solid #ddd;border-radius:8px;padding:8px 10px;font-size:13px;outline:none}
+    .ai-chat-form button{background:#6366f1;color:#fff;border:none;border-radius:8px;padding:0 12px;cursor:pointer;font-weight:700}
+
+    .toast-msg{position:fixed;bottom:24px;left:24px;background:#1f2937;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,0.2);opacity:0;pointer-events:none;transform:translateY(10px);transition:0.25s;z-index:1001}
+    .toast-msg.show{opacity:1;transform:translateY(0)}
+
+    @media(max-width:640px){
+      .promo-banner{flex-direction:column;align-items:flex-start}
+      .btn-search, .btn-ai-search{flex:1;justify-content:center}
+    }
   </style>
 </head>
 <body>
-  <div class="box">
-    <p><a href="/">← Quay lại danh sách deal</a></p>
-    <div class="top-row">
-      <img src="{{ deal.image or default_img }}" alt="{{ deal.name }}">
-      <div class="info">
-        <small style="color:#666;">{{ deal.category }} • {{ plat|upper }}</small>
-        <h1 style="font-size:20px;margin:6px 0 10px;">{{ deal.name }}</h1>
-        <div><span class="price">{{ deal.price }}</span>{% if deal.old_price %}<span class="old">{{ deal.old_price }}</span>{% endif %}</div>
-        {% if code %}<div class="voucher">Mã giảm giá: {{ code }}</div>{% endif %}
-        {% if deal.ingredients %}<div style="margin-top:10px;font-size:13.5px;color:#444;">{{ deal.ingredients|nl2br }}</div>{% endif %}
-        <a class="btn-buy" href="/go/{{ deal.id }}" target="_blank" rel="nofollow sponsored noopener">LẤY MÃ & MUA NGAY ({{ deal.clicks or 0 }} lượt click)</a>
+  <header class="header">
+    <div class="header-container">
+      <a href="/" class="logo">SĂN SALE <span>247</span></a>
+      <nav class="nav">
+        <a href="/" class="{% if not active_platform %}active{% endif %}">Deal Hot</a>
+        <a href="/?platform=shopee" class="{% if active_platform == 'shopee' %}active{% endif %}">Shopee</a>
+        <a href="/?platform=lazada" class="{% if active_platform == 'lazada' %}active{% endif %}">Lazada</a>
+        <a href="/?type=voucher">Mã Giảm Giá</a>
+      </nav>
+      <a href="/admin" class="admin-menu-btn" title="Quản trị"><i class="fa-solid fa-gear"></i></a>
+    </div>
+  </header>
+
+  <div class="container">
+    <div class="promo-banner">
+      <div class="banner-content">
+        <h2>Săn Deal Xịn - Hoàn Tiền Cực Đã Mỗi Ngày</h2>
+        <p>Tổng hợp mã giảm giá Shopee &amp; Lazada chọn lọc, cập nhật liên tục theo khung giờ vàng.</p>
+      </div>
+      <div class="banner-badge">GIẢM ĐẾN 50%+<br>FREESHIP XTRA</div>
+    </div>
+
+    <div class="flash-bar">
+      <span><i class="fa-solid fa-bolt"></i> FLASH SALE KHUNG GIỜ VÀNG ĐANG CHẠY</span>
+      <div class="countdown-box">
+        <span>Kết thúc sau:</span>
+        <span id="cd-h" class="time-unit">00</span>:
+        <span id="cd-m" class="time-unit">00</span>:
+        <span id="cd-s" class="time-unit">00</span>
       </div>
     </div>
-    {% if related %}
-    <hr style="margin:22px 0;border:none;border-top:1px solid #eee;">
-    <h3>Deal tương tự</h3>
-    <div class="rel-grid">
-      {% for r in related %}
-      <a class="rel-card" href="/deal/{{ r.id }}">
-        <img src="{{ r.image or default_img }}" alt="{{ r.name }}">
-        <div style="font-size:12.5px;font-weight:700;margin-top:6px;">{{ r.name[:45] }}</div>
-        <div style="color:#ee4d2d;font-weight:800;font-size:13px;margin-top:4px;">{{ r.price }}</div>
-      </a>
-      {% endfor %}
+
+    <div class="search-box-wrap">
+      <form class="search-form" method="GET" action="/" id="searchForm">
+        <input type="text" id="searchInput" name="q" value="{{ q or '' }}" placeholder="Tìm tên deal hoặc gõ nhu cầu (VD: đồ gia dụng dưới 200k, tai nghe)...">
+        <button type="submit" class="btn-search"><i class="fa-solid fa-magnifying-glass"></i> Tìm Deal</button>
+        <button type="button" class="btn-ai-search" id="btnAISearch" onclick="runAISearch()"><i class="fa-solid fa-wand-magic-sparkles"></i> Tìm bằng AI</button>
+        {% if q or active_cat or active_platform or max_price %}
+        <a href="/" class="btn-reset"><i class="fa-solid fa-rotate-left"></i> Đặt lại</a>
+        {% endif %}
+      </form>
+
+      <div id="aiReasonBox" class="ai-reason-box {% if ai_reason %}show{% endif %}">
+        <i class="fa-solid fa-robot"></i>
+        <span id="aiReasonText">{{ ai_reason or '' }}</span>
+      </div>
+
+      <div class="filter-row">
+        <div class="categories">
+          <a href="/" class="cat-item {% if not active_cat %}on{% endif %}">Tất cả</a>
+          <a href="/?cat=dien-tu" class="cat-item {% if active_cat == 'dien-tu' %}on{% endif %}">Đồ điện tử</a>
+          <a href="/?cat=gia-dung" class="cat-item {% if active_cat == 'gia-dung' %}on{% endif %}">Nhà cửa &amp; Đời sống</a>
+          <a href="/?cat=thoi-trang" class="cat-item {% if active_cat == 'thoi-trang' %}on{% endif %}">Thời trang</a>
+          <a href="/?cat=my-pham" class="cat-item {% if active_cat == 'my-pham' %}on{% endif %}">Làm đẹp</a>
+        </div>
+        <div class="price-pills">
+          <a href="/?max_price=100000" class="price-pill {% if max_price == 100000 %}on{% endif %}">≤ 100k</a>
+          <a href="/?max_price=200000" class="price-pill {% if max_price == 200000 %}on{% endif %}">≤ 200k</a>
+          <a href="/?max_price=500000" class="price-pill {% if max_price == 500000 %}on{% endif %}">≤ 500k</a>
+        </div>
+      </div>
     </div>
-    {% endif %}
+
+    <div class="grid" id="dealsGrid">
+      {% if deals %}
+        {% for deal in deals %}
+        <div class="product-card" data-code="{{ deal.voucher_code or '' }}" data-url="{{ deal.aff_url or deal.url or '#' }}">
+          <div class="img-wrap">
+            {% if deal.is_hot %}<span class="badge-hot">HOT DEAL</span>{% endif %}
+            {% if deal.discount %}<span class="badge-discount">-{{ deal.discount }}%</span>{% endif %}
+            <img src="{{ deal.image_url or 'https://via.placeholder.com/300x240?text=San+Sale+247' }}" alt="{{ deal.title }}">
+          </div>
+          <div class="card-body">
+            <a href="/deal/{{ deal.id }}" style="text-decoration:none;"><div class="product-title">{{ deal.title }}</div></a>
+            <div class="price-section">
+              <span class="current-price">{{ deal.sale_price }}</span>
+              {% if deal.original_price %}<span class="original-price">{{ deal.original_price }}</span>{% endif %}
+            </div>
+            <div class="meta-row">
+              <span class="sold-count">{{ deal.sold_text or 'Đang bán chạy' }}</span>
+              <span class="sold-count">{{ (deal.platform or 'Shopee')|upper }}</span>
+            </div>
+            {% if deal.voucher_code %}
+            <div class="voucher-tag"><i class="fa-solid fa-ticket"></i> Mã: {{ deal.voucher_code }}</div>
+            {% endif %}
+            <div class="card-actions">
+              <a href="/go/{{ deal.id }}" target="_blank" rel="nofollow sponsored noopener" class="btn-buy">
+                <i class="fa-solid fa-bag-shopping"></i> Mua Ngay
+              </a>
+              <button type="button" class="btn-icon" title="Copy mã giảm giá" onclick="copyDealCode(this)">
+                <i class="fa-regular fa-copy"></i>
+              </button>
+              <button type="button" class="btn-icon" title="Copy link chia sẻ" onclick="shareDealLink(this)">
+                <i class="fa-solid fa-share-nodes"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+        {% endfor %}
+      {% else %}
+        <div style="grid-column:1/-1;text-align:center;padding:36px;background:#fff;border-radius:12px;color:#555;">
+          Hiện chưa có deal nào khớp điều kiện này. Thử bấm <strong>Tìm bằng AI</strong> hoặc chọn <a href="/">Tất cả</a> nhé!
+        </div>
+      {% endif %}
+    </div>
   </div>
-</body>
-</html>
-""", deal=deal, plat=plat, aff_url=aff_url, code=code, caption=caption, related=related, default_img=DEFAULT_DEAL_IMAGE)
 
+  <!-- CHATBOT AI -->
+  <button type="button" class="ai-fab" title="Hỏi Trợ lý AI Săn Sale" onclick="toggleAIChat()">
+    <i class="fa-solid fa-robot"></i>
+  </button>
 
-@app.route("/")
-def index():
-    q = (request.args.get("q") or "").strip()
-    use_ai = request.args.get("ai") == "1"
-    cat = (request.args.get("cat") or "").strip()
-    platform = (request.args.get("platform") or "").strip().lower()
-    deal_type = (request.args.get("type") or "").strip().lower()
+  <div class="ai-chat-panel" id="aiChatPanel">
+    <div class="ai-chat-header">
+      <span><i class="fa-solid fa-wand-magic-sparkles"></i> Trợ lý AI Săn Sale 247</span>
+      <button type="button" onclick="toggleAIChat()" style="background:none;border:none;color:#fff;font-size:16px;cursor:pointer;">✕</button>
+    </div>
+    <div class="ai-quick-prompts">
+      <button type="button" class="ai-quick-btn" onclick="quickAsk('Gợi ý deal hot dưới 200k')">Deal ≤ 200k</button>
+      <button type="button" class="ai-quick-btn" onclick="quickAsk('Tìm mã giảm giá & voucher hôm nay')">Mã giảm giá</button>
+      <button type="button" class="ai-quick-btn" onclick="quickAsk('Gợi ý đồ gia dụng hoặc điện tử đáng mua')">Gợi ý đáng mua</button>
+    </div>
+    <div class="ai-chat-body" id="aiChatBody">
+      <div class="ai-msg bot">Chào bạn! Mình là Trợ lý AI Săn Sale 247. Bạn cần tìm deal theo tầm giá, sản phẩm hay mã giảm giá nào?</div>
+    </div>
+    <form class="ai-chat-form" onsubmit="sendAIChat(event)">
+      <input type="text" id="aiChatInput" placeholder="Hỏi AI tìm deal..." required>
+      <button type="submit"><i class="fa-solid fa-paper-plane"></i></button>
+    </form>
+  </div>
 
-    cat_map = {
-        "dien-tu": "Công nghệ & Điện tử",
-        "gia-dung": "Gia dụng",
-        "thoi-trang": "Thời trang & Mỹ phẩm",
-        "my-pham": "Thời trang & Mỹ phẩm",
+  <div id="toast" class="toast-msg">Đã sao chép!</div>
+
+  <script>
+    const chatHistory = [];
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg;
+      t.classList.add('show');
+      setTimeout(() => t.classList.remove('show'), 2200);
     }
-    active_cat = cat_map.get(cat, cat)
 
-    base_query = Food.query.filter(Food.status == "approved")
-    if active_cat and active_cat != "Tất cả":
-        base_query = base_query.filter(Food.category == active_cat)
-    if platform in ("shopee", "lazada"):
-        base_query = base_query.filter(
-            db.or_(Food.servings.ilike(f"%{platform}%"), Food.aff_link.ilike(f"%{platform}%"))
-        )
-    if deal_type == "voucher":
-        base_query = base_query.filter(
-            db.or_(
-                Food.category == "Mã giảm giá & Voucher",
-                Food.ingredients.ilike("%mã%"),
-                Food.ingredients.ilike("%voucher%"),
-                Food.difficulty.ilike("%mã%"),
-            )
-        )
+    function copyDealCode(btn) {
+      const card = btn.closest('.product-card');
+      const code = card.dataset.code || '';
+      if (!code) return showToast('Deal này áp dụng trực tiếp trên link!');
+      navigator.clipboard.writeText(code).then(() => showToast('Đã copy mã: ' + code));
+    }
 
-    ai_reason = ""
-    rows = []
+    function shareDealLink(btn) {
+      const card = btn.closest('.product-card');
+      const url = card.dataset.url || window.location.href;
+      navigator.clipboard.writeText(url).then(() => showToast('Đã copy link deal để chia sẻ!'));
+    }
 
-    # Nếu có từ khóa tìm kiếm: ưu tiên tìm AI nếu bật ?ai=1 hoặc câu tìm kiếm dài (> 2 từ)
-    if q and ai_client and (use_ai or len(q.split()) >= 3):
-        candidates = base_query.order_by(Food.clicks.desc(), Food.id.desc()).limit(80).all()
-        matched_ids, ai_reason = ai_smart_filter_deals(q, candidates)
-        if matched_ids is not None:
-            id_map = {d.id: d for d in candidates}
-            rows = [id_map[i] for i in matched_ids if i in id_map]
+    function renderDealCards(deals) {
+      const grid = document.getElementById('dealsGrid');
+      if (!deals || !deals.length) {
+        grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:32px;background:#fff;border-radius:12px;">Không tìm thấy deal phù hợp với yêu cầu của bạn.</div>';
+        return;
+      }
+      grid.innerHTML = deals.map(d => `
+        <div class="product-card" data-code="${d.voucher_code || ''}" data-url="${d.aff_url || '#'}">
+          <div class="img-wrap">
+            ${d.is_hot ? '<span class="badge-hot">HOT DEAL</span>' : ''}
+            ${d.discount ? `<span class="badge-discount">-${d.discount}%</span>` : ''}
+            <img src="${d.image_url}" alt="${d.title}">
+          </div>
+          <div class="card-body">
+            <a href="/deal/${d.id}" style="text-decoration:none;"><div class="product-title">${d.title}</div></a>
+            <div class="price-section">
+              <span class="current-price">${d.sale_price}</span>
+              ${d.original_price ? `<span class="original-price">${d.original_price}</span>` : ''}
+            </div>
+            <div class="meta-row">
+              <span class="sold-count">${d.sold_text || 'Đang bán chạy'}</span>
+              <span class="sold-count">${(d.platform || 'Shopee').toUpperCase()}</span>
+            </div>
+            ${d.voucher_code ? `<div class="voucher-tag"><i class="fa-solid fa-ticket"></i> Mã: ${d.voucher_code}</div>` : ''}
+            <div class="card-actions">
+              <a href="/go/${d.id}" target="_blank" rel="nofollow sponsored noopener" class="btn-buy">
+                <i class="fa-solid fa-bag-shopping"></i> Mua Ngay
+              </a>
+              <button type="button" class="btn-icon" title="Copy mã giảm giá" onclick="copyDealCode(this)">
+                <i class="fa-regular fa-copy"></i>
+              </button>
+              <button type="button" class="btn-icon" title="Copy link chia sẻ" onclick="shareDealLink(this)">
+                <i class="fa-solid fa-share-nodes"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+      `).join('');
+    }
 
-    # Fallback về tìm kiếm từ khóa truyền thống nếu không dùng AI hoặc AI không trả kết quả
-    if not rows:
-        query = base_query
-        if q:
-            like_q = f"%{q}%"
-            query = query.filter(
-                db.or_(
-                    Food.name.ilike(like_q),
-                    Food.ingredients.ilike(like_q),
-                    Food.difficulty.ilike(like_q),
-                )
-            )
-        rows = query.order_by(Food.clicks.desc(), Food.id.desc()).limit(60).all()
-
-    deals = [serialize_deal(r) for r in rows]
-
-    return render_template(
-        "index.html",
-        deals=deals,
-        q=q,
-        ai_reason=ai_reason,
-        ai_enabled=bool(ai_client),
-        active_cat=cat or active_cat,
-        categories=CATEGORIES,
-    )
-
-
-# ================= API AI TÌM KIẾM & CHATBOT =================
-
-@app.route("/api/ai-search", methods=["POST"])
-def api_ai_search():
-    data = request.get_json(silent=True) or {}
-    q = (data.get("q") or "").strip()
-    if not q:
-        return jsonify({"ok": False, "error": "Vui lòng nhập nội dung cần tìm."}), 400
-    if not ai_client:
-        return jsonify({"ok": False, "error": "Chưa cấu hình GEMINI_API_KEY trên server."}), 503
-
-    candidates = Food.query.filter(Food.status == "approved").order_by(Food.clicks.desc(), Food.id.desc()).limit(80).all()
-    matched_ids, reason = ai_smart_filter_deals(q, candidates)
-    if matched_ids is None:
-        return jsonify({"ok": False, "error": "AI tạm thời bận, vui lòng thử lại."}), 500
-
-    id_map = {d.id: d for d in candidates}
-    deals = [serialize_deal(id_map[i]) for i in matched_ids if i in id_map]
-    return jsonify({"ok": True, "reason": reason, "deals": deals})
-
-
-@app.route("/api/ai-chat", methods=["POST"])
-def api_ai_chat():
-    data = request.get_json(silent=True) or {}
-    message = (data.get("message") or "").strip()
-    if not message:
-        return jsonify({"ok": False, "reply": "Bạn muốn tìm deal gì hôm nay?"})
-    if not ai_client:
-        return jsonify({"ok": False, "reply": "Trợ lý AI đang bảo trì (chưa cài GEMINI_API_KEY)."})
-
-    top_deals = Food.query.filter(Food.status == "approved").order_by(Food.clicks.desc(), Food.id.desc()).limit(40).all()
-    deal_lines = "\n".join([
-        f"- [ID {d.id}] {d.name} | Giá: {d.price} (Gốc: {d.old_price}) | Sàn: {d.servings} | Link: /deal/{d.id} | Ghi chú: {d.ingredients[:80]}"
-        for d in top_deals
-    ])
-
-    prompt = f"""Bạn là trợ lý săn sale nhiệt tình của website Săn Sale 247.
-Dưới đây là danh sách các deal hot hiện có trên web:
-{deal_lines}
-
-Khách hàng hỏi: "{message}"
-
-Hãy trả lời ngắn gọn, tự nhiên, hữu ích bằng tiếng Việt. Nếu có sản phẩm phù hợp trong danh sách trên, hãy gợi ý tên sản phẩm, giá sale và kèm đường dẫn /deal/<ID> để khách bấm xem."""
-    try:
-        resp = ai_client.models.generate_content(model=AI_MODEL, contents=prompt)
-        return jsonify({"ok": True, "reply": (resp.text or "").strip()})
-    except Exception as e:
-        log.warning("AI chat error: %s", e)
-        return jsonify({"ok": False, "reply": "Xin lỗi, hệ thống AI đang quá tải một chút. Bạn thử lại nhé!"})
-
-
-@app.route("/api/ai-generate-desc", methods=["POST"])
-@admin_required
-def api_ai_generate_desc():
-    if not ai_client:
-        return jsonify({"ok": False, "error": "Chưa cấu hình GEMINI_API_KEY"}), 503
-    data = request.get_json(silent=True) or {}
-    name = (data.get("name") or "").strip()
-    price = (data.get("price") or "").strip()
-    old_price = (data.get("old_price") or "").strip()
-    if not name:
-        return jsonify({"ok": False, "error": "Nhập tên sản phẩm trước"}), 400
-
-    prompt = f"""Viết mô tả ngắn gọn, thu hút để đăng deal săn sale cho sản phẩm:
-Tên: {name}
-Giá sale: {price}
-Giá gốc: {old_price}
-
-Trả về JSON thuần (không markdown):
-{{"category": "chọn 1 trong: Công nghệ & Điện tử, Thời trang & Mỹ phẩm, Gia dụng, Mã giảm giá & Voucher", "ingredients": "2-3 dòng điểm nổi bật + nhắc lấy mã giảm giá/freeship"}}"""
-    try:
-        resp = ai_client.models.generate_content(model=AI_MODEL, contents=prompt)
-        raw = re.sub(r'^```(?:json)?|```$', '', (resp.text or "").strip()).strip()
-        parsed = json.loads(raw)
-        return jsonify({"ok": True, "data": parsed})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-
-# ================= AUTH & ADMIN =================
-
-@app.route("/login", methods=["GET", "POST"])
-def login():
-    next_url = request.args.get("next") or url_for("index")
-    if request.method == "POST":
-        username = (request.form.get("username") or "").strip()
-        password = request.form.get("password") or ""
-        user = User.query.filter(
-            db.or_(User.username == username, User.email == username)
-        ).first()
-        if user and user.password and check_password_hash(user.password, password):
-            session.permanent = True
-            session["user_id"] = user.id
-            return redirect(next_url if next_url.startswith("/") else url_for("index"))
-        return render_template_string("<h3>Sai tài khoản hoặc mật khẩu</h3><a href='/login'>Thử lại</a>"), 401
-    return render_template_string("""
-    <form method="post">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <h2>Đăng nhập Săn Sale 247</h2>
-      <input type="text" name="username" placeholder="Username hoặc Email" required>
-      <input type="password" name="password" placeholder="Mật khẩu" required>
-      <button type="submit">Đăng nhập</button>
-    </form>
-    """)
-
-
-@app.route("/logout")
-def logout():
-    session.clear()
-    return redirect(url_for("index"))
-
-
-@app.route("/admin", methods=["GET", "POST"])
-@admin_required
-def admin():
-    if request.method == "POST":
-        action = request.form.get("action") or "create"
-        if action == "delete":
-            deal_id = request.form.get("deal_id", type=int)
-            item = Food.query.get(deal_id)
-            if item:
-                db.session.delete(item)
-                db.session.commit()
-            return redirect(url_for("admin"))
-
-        name = (request.form.get("name") or "").strip()
-        if not name:
-            return redirect(url_for("admin"))
-        category = normalize_category(request.form.get("category"))
-        price = (request.form.get("price") or "0đ").strip()
-        old_price = (request.form.get("old_price") or "").strip()
-        discount = (request.form.get("discount") or "").strip()
-        sold = (request.form.get("sold") or "Deal Hot").strip()
-        servings = (request.form.get("servings") or "Shopee").strip()
-        difficulty = (request.form.get("difficulty") or "Hot Deal").strip()
-        image = (request.form.get("image") or DEFAULT_DEAL_IMAGE).strip()
-        aff_link = (request.form.get("aff_link") or "[https://shopee.vn](https://shopee.vn)").strip()
-        ingredients = (request.form.get("ingredients") or "").strip()
-
-        new_deal = Food(
-            name=name,
-            category=category,
-            price=price,
-            old_price=old_price,
-            discount=discount,
-            sold=sold,
-            servings=servings,
-            difficulty=difficulty,
-            image=image,
-            aff_link=aff_link,
-            ingredients=ingredients,
-            status="approved",
-            author_name=BRAND_AUTHOR,
-            author_id=get_current_user().id if get_current_user() else None,
-        )
-        db.session.add(new_deal)
-        db.session.commit()
-        return redirect(url_for("admin"))
-
-    all_deals = Food.query.order_by(Food.id.desc()).limit(100).all()
-    enriched = []
-    for d in all_deals:
-        aff = build_aff_url(d.aff_link, sub_id=f"{AFF_SUB_ID}_deal{d.id}")
-        enriched.append({
-            "obj": d,
-            "aff_url": aff,
-            "caption": build_social_caption(d, aff),
-        })
-
-    return render_template_string("""
-    <h2>Quản trị Deal - Săn Sale 247</h2>
-    <p><a href="/">Về trang chủ</a> | <a href="/logout">Đăng xuất</a></p>
-    <form method="post" id="dealForm">
-      <input type="hidden" name="csrf_token" id="csrfToken" value="{{ csrf_token() }}">
-      <input type="hidden" name="action" value="create">
-      <input type="text" name="name" id="dealName" placeholder="Tên sản phẩm / deal" required>
-      <button type="button" onclick="genAI()" style="background:#6366f1;color:#fff;border:none;padding:4px 10px;border-radius:6px;cursor:pointer;">✨ AI tự viết mô tả</button><br>
-      <input type="text" name="category" id="dealCat" placeholder="Danh mục (VD: Công nghệ & Điện tử, Gia dụng...)" value="Công nghệ & Điện tử"><br>
-      <input type="text" name="price" id="dealPrice" placeholder="Giá sale (VD: 149.000đ)" required><br>
-      <input type="text" name="old_price" id="dealOldPrice" placeholder="Giá gốc (VD: 269.000đ)"><br>
-      <input type="text" name="discount" placeholder="% giảm (VD: 45%)"><br>
-      <input type="text" name="servings" placeholder="Sàn (Shopee / Lazada)" value="Shopee"><br>
-      <input type="text" name="difficulty" placeholder="Nhãn / Mã (VD: HOT DEAL | Mã: SALE50K)"><br>
-      <input type="text" name="image" placeholder="Link ảnh sản phẩm"><br>
-      <input type="text" name="aff_link" placeholder="Link Affiliate Shopee / Lazada" required><br>
-      <textarea name="ingredients" id="dealIng" rows="3" cols="50" placeholder="Ghi chú & mã giảm giá (VD: Mã: SALE50K, freeship đơn 0đ)"></textarea><br>
-      <button type="submit">Đăng Deal</button>
-    </form>
-    <script>
-      async function genAI() {
-        const name = document.getElementById('dealName').value;
-        if (!name) return alert('Nhập tên sản phẩm trước!');
-        const res = await fetch('/api/ai-generate-desc', {
+    async function runAISearch() {
+      const q = document.getElementById('searchInput').value.trim();
+      if (!q) return showToast('Nhập nội dung cần tìm để AI gợi ý nhé!');
+      const btn = document.getElementById('btnAISearch');
+      const oldHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Đang lọc AI...';
+      try {
+        const res = await fetch('/api/ai-search', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-CSRFToken': document.getElementById('csrfToken').value
-          },
-          body: JSON.stringify({
-            name: name,
-            price: document.getElementById('dealPrice').value,
-            old_price: document.getElementById('dealOldPrice').value
-          })
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({q})
         });
         const j = await res.json();
-        if (j.ok) {
-          document.getElementById('dealCat').value = j.data.category || '';
-          document.getElementById('dealIng').value = j.data.ingredients || '';
-        } else {
-          alert(j.error || 'Lỗi AI');
+        if (!j.ok) return showToast(j.error || 'AI chưa phản hồi được');
+        const box = document.getElementById('aiReasonBox');
+        const txt = document.getElementById('aiReasonText');
+        if (j.reason) {
+          txt.textContent = j.reason;
+          box.classList.add('show');
         }
+        renderDealCards(j.deals || []);
+      } catch (e) {
+        showToast('Lỗi kết nối AI');
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = oldHtml;
       }
-    </script>
-    <hr>
-    <h3>Danh sách Deal ({{ enriched|length }})</h3>
-    {% for row in enriched %}
-      <div style="border:1px solid #ccc;padding:10px;margin:10px 0;">
-        <strong>#{{ row.obj.id }} - {{ row.obj.name }}</strong> | Giá: {{ row.obj.price }} | Click: <b>{{ row.obj.clicks or 0 }}</b><br>
-        <small>Link Aff: {{ row.aff_url }}</small><br>
-        <textarea rows="5" cols="60" readonly>{{ row.caption }}</textarea><br>
-        <form method="post" style="display:inline;">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-          <input type="hidden" name="action" value="delete">
-          <input type="hidden" name="deal_id" value="{{ row.obj.id }}">
-          <button type="submit">Xóa</button>
-        </form>
-      </div>
-    {% endfor %}
-    """, enriched=enriched)
+    }
 
+    function toggleAIChat() {
+      document.getElementById('aiChatPanel').classList.toggle('open');
+    }
 
-@app.route("/export.csv")
-@admin_required
-def export_csv():
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["id", "name", "category", "price", "old_price", "discount", "clicks", "aff_link"])
-    for d in Food.query.order_by(Food.id.desc()).all():
-        writer.writerow([d.id, d.name, d.category, d.price, d.old_price, d.discount, d.clicks or 0, d.aff_link])
-    output.seek(0)
-    return app.response_class(
-        output.getvalue(),
-        mimetype="text/csv",
-        headers={"Content-Disposition": "attachment; filename=sansale247_deals.csv"},
-    )
+    function quickAsk(text) {
+      const panel = document.getElementById('aiChatPanel');
+      if (!panel.classList.contains('open')) panel.classList.add('open');
+      document.getElementById('aiChatInput').value = text;
+      document.getElementById('aiChatPanel').querySelector('.ai-chat-form').requestSubmit();
+    }
 
+    async function sendAIChat(e) {
+      e.preventDefault();
+      const input = document.getElementById('aiChatInput');
+      const body = document.getElementById('aiChatBody');
+      const msg = input.value.trim();
+      if (!msg) return;
 
-with app.app_context():
-    db.create_all()
-    admin_user = os.environ.get("ADMIN_USERNAME", "admin")
-    admin_pass = os.environ.get("ADMIN_PASSWORD")
-    if admin_pass and not User.query.filter_by(username=admin_user).first():
-        u = User(
-            username=admin_user,
-            password=generate_password_hash(admin_pass),
-            full_name=BRAND_AUTHOR,
-            role="admin",
-        )
-        db.session.add(u)
-        db.session.commit()
+      body.innerHTML += `<div class="ai-msg user">${msg}</div>`;
+      input.value = '';
+      body.scrollTop = body.scrollHeight;
 
+      const loadingId = 'ai-loading-' + Date.now();
+      body.innerHTML += `<div class="ai-msg bot" id="${loadingId}">Đang tìm deal cho bạn...</div>`;
+      body.scrollTop = body.scrollHeight;
 
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=not IS_PROD)
+      try {
+        const res = await fetch('/api/ai-chat', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({message: msg, history: chatHistory})
+        });
+        const j = await res.json();
+        const reply = j.reply || 'Không có phản hồi.';
+        const el = document.getElementById(loadingId);
+        if (el) el.textContent = reply;
+        chatHistory.push({role: 'user', text: msg}, {role: 'assistant', text: reply});
+      } catch (err) {
+        const el = document.getElementById(loadingId);
+        if (el) el.textContent = 'Lỗi kết nối máy chủ.';
+      }
+      body.scrollTop = body.scrollHeight;
+    }
+
+    const slots = [0, 9, 12, 15, 21];
+    function updateCountdown() {
+      const now = new Date();
+      let target = new Date(now);
+      const nextHour = slots.find(h => h > now.getHours() || (h === now.getHours() && now.getMinutes() === 0 && now.getSeconds() === 0));
+      if (nextHour !== undefined) {
+        target.setHours(nextHour, 0, 0, 0);
+      } else {
+        target.setDate(target.getDate() + 1);
+        target.setHours(slots[0], 0, 0, 0);
+      }
+      const diff = Math.max(0, Math.floor((target - now) / 1000));
+      const h = String(Math.floor(diff / 3600)).padStart(2, '0');
+      const m = String(Math.floor((diff % 3600) / 60)).padStart(2, '0');
+      const s = String(diff % 60).padStart(2, '0');
+      document.getElementById('cd-h').textContent = h;
+      document.getElementById('cd-m').textContent = m;
+      document.getElementById('cd-s').textContent = s;
+    }
+    updateCountdown();
+    setInterval(updateCountdown, 1000);
+  </script>
+</body>
+</html>
