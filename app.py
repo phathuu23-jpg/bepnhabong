@@ -628,6 +628,78 @@ Chỉ trả về JSON hợp lệ (không markdown):
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+@app.route("/api/ai-parse-shopee", methods=["POST"])
+@admin_required
+def api_ai_parse_shopee():
+    data = request.get_json(silent=True) or {}
+    raw_text = (data.get("raw_text") or "").strip()
+    if not raw_text:
+        return jsonify({"ok": False, "error": "Vui lòng dán link hoặc nội dung sản phẩm Shopee."}), 400
+
+    urls = re.findall(r'https?://[^\s\)\]]+', raw_text)
+    aff_link = ""
+    image_link = ""
+    for u in urls:
+        low_u = u.lower()
+        if any(ext in low_u for ext in (".jpg", ".jpeg", ".png", ".webp", "susercontent.com")):
+            if not image_link:
+                image_link = u
+        elif any(dom in low_u for dom in ("shopee", "s.shopee.vn", "lazada", "involvey", "goeco", "atplink")):
+            if not aff_link:
+                aff_link = u
+
+    if not ai_client:
+        return jsonify({
+            "ok": True,
+            "data": {
+                "name": raw_text.splitlines()[0][:180],
+                "category": "Công nghệ & Điện tử",
+                "price": "",
+                "old_price": "",
+                "discount": "",
+                "servings": "Lazada" if "lazada" in aff_link.lower() else "Shopee",
+                "difficulty": "HOT DEAL",
+                "image": image_link,
+                "aff_link": aff_link,
+                "ingredients": "Freeship đơn 0đ - Số lượng deal có hạn"
+            }
+        })
+
+    prompt = f"""Trích xuất thông tin deal từ nội dung/link Shopee dưới đây để điền vào form đăng deal:
+\"\"\"{raw_text[:2500]}\"\"\"
+
+Chỉ trả về JSON hợp lệ (không markdown):
+{{
+  "name": "tên sản phẩm ngắn gọn, rõ ràng",
+  "category": "chọn 1 trong: Công nghệ & Điện tử, Thời trang & Mỹ phẩm, Gia dụng, Mã giảm giá & Voucher",
+  "price": "giá sale định dạng VD: 149.000đ",
+  "old_price": "giá gốc định dạng VD: 269.000đ (nếu có)",
+  "discount": "% giảm định dạng VD: 45% (nếu có)",
+  "servings": "Shopee hoặc Lazada",
+  "difficulty": "nhãn/mã ngắn VD: HOT DEAL",
+  "image": "{image_link}",
+  "aff_link": "{aff_link}",
+  "ingredients": "2-3 dòng mô tả hấp dẫn + nhắc lấy voucher/freeship"
+}}"""
+
+    try:
+        resp = ai_client.models.generate_content(model=AI_MODEL, contents=prompt)
+        parsed = _extract_json_object(resp.text)
+        if not isinstance(parsed, dict):
+            parsed = {}
+        parsed["category"] = normalize_category(parsed.get("category"))
+        if aff_link and not parsed.get("aff_link"):
+            parsed["aff_link"] = aff_link
+        if image_link and not parsed.get("image"):
+            parsed["image"] = image_link
+        if not parsed.get("servings"):
+            parsed["servings"] = "Lazada" if "lazada" in (parsed.get("aff_link") or "").lower() else "Shopee"
+        return jsonify({"ok": True, "data": parsed})
+    except Exception as e:
+        log.warning("AI parse shopee error: %s", e)
+        return jsonify({"ok": False, "error": f"Lỗi AI: {e}"}), 500
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     next_url = request.args.get("next") or url_for("index")
@@ -719,6 +791,14 @@ def admin():
     return render_template_string("""
     <h2>Quản trị Deal - Săn Sale 247</h2>
     <p><a href="/">Về trang chủ</a> | <a href="/logout">Đăng xuất</a></p>
+
+    <div style="background:#fff7ed;border:1px solid #fdba74;padding:12px;border-radius:8px;margin-bottom:16px;">
+      <strong>⚡ Nhập nhanh từ Shopee (dán link hoặc copy text sản phẩm):</strong><br>
+      <textarea id="quickShopeeInput" rows="3" cols="65" placeholder="Dán link Shopee/s.shopee.vn hoặc copy tên + giá + link từ trang Shopee Affiliate vào đây..."></textarea><br>
+      <button type="button" onclick="parseShopeeQuick()" style="margin-top:6px;background:#ea580c;color:#fff;border:none;padding:6px 12px;border-radius:6px;cursor:pointer;">🚀 Tự điền form bằng AI</button>
+      <span id="quickStatus" style="margin-left:8px;font-size:13px;color:#555;"></span>
+    </div>
+
     <form method="post" id="dealForm">
       <input type="hidden" name="csrf_token" id="csrfToken" value="{{ csrf_token() }}">
       <input type="hidden" name="action" value="create">
@@ -727,15 +807,55 @@ def admin():
       <input type="text" name="category" id="dealCat" placeholder="Danh mục (VD: Công nghệ & Điện tử, Gia dụng...)" value="Công nghệ & Điện tử"><br>
       <input type="text" name="price" id="dealPrice" placeholder="Giá sale (VD: 149.000đ)" required><br>
       <input type="text" name="old_price" id="dealOldPrice" placeholder="Giá gốc (VD: 269.000đ)"><br>
-      <input type="text" name="discount" placeholder="% giảm (VD: 45%)"><br>
-      <input type="text" name="servings" placeholder="Sàn (Shopee / Lazada)" value="Shopee"><br>
-      <input type="text" name="difficulty" placeholder="Nhãn / Mã (VD: HOT DEAL | Mã: SALE50K)"><br>
-      <input type="text" name="image" placeholder="Link ảnh sản phẩm"><br>
-      <input type="text" name="aff_link" placeholder="Link Affiliate Shopee / Lazada" required><br>
+      <input type="text" name="discount" id="dealDiscount" placeholder="% giảm (VD: 45%)"><br>
+      <input type="text" name="servings" id="dealServings" placeholder="Sàn (Shopee / Lazada)" value="Shopee"><br>
+      <input type="text" name="difficulty" id="dealDiff" placeholder="Nhãn / Mã (VD: HOT DEAL | Mã: SALE50K)"><br>
+      <input type="text" name="image" id="dealImage" placeholder="Link ảnh sản phẩm"><br>
+      <input type="text" name="aff_link" id="dealAff" placeholder="Link Affiliate Shopee / Lazada" required><br>
       <textarea name="ingredients" id="dealIng" rows="3" cols="50" placeholder="Ghi chú & mã giảm giá (VD: Mã: SALE50K, freeship đơn 0đ)"></textarea><br>
       <button type="submit">Đăng Deal</button>
     </form>
     <script>
+      function fillFormData(d) {
+        if (!d) return;
+        if (d.name) document.getElementById('dealName').value = d.name;
+        if (d.category) document.getElementById('dealCat').value = d.category;
+        if (d.price) document.getElementById('dealPrice').value = d.price;
+        if (d.old_price) document.getElementById('dealOldPrice').value = d.old_price;
+        if (d.discount) document.getElementById('dealDiscount').value = d.discount;
+        if (d.servings) document.getElementById('dealServings').value = d.servings;
+        if (d.difficulty) document.getElementById('dealDiff').value = d.difficulty;
+        if (d.image) document.getElementById('dealImage').value = d.image;
+        if (d.aff_link) document.getElementById('dealAff').value = d.aff_link;
+        if (d.ingredients) document.getElementById('dealIng').value = d.ingredients;
+      }
+
+      async function parseShopeeQuick() {
+        const rawText = document.getElementById('quickShopeeInput').value.trim();
+        const st = document.getElementById('quickStatus');
+        if (!rawText) return alert('Vui lòng dán link hoặc nội dung sản phẩm Shopee trước!');
+        st.textContent = 'Đang phân tích bằng AI...';
+        try {
+          const res = await fetch('/api/ai-parse-shopee', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-CSRFToken': document.getElementById('csrfToken').value
+            },
+            body: JSON.stringify({ raw_text: rawText })
+          });
+          const j = await res.json();
+          if (j.ok && j.data) {
+            fillFormData(j.data);
+            st.textContent = 'Đã điền xong! Kiểm tra lại rồi bấm Đăng Deal.';
+          } else {
+            st.textContent = j.error || 'Không tách được dữ liệu';
+          }
+        } catch (err) {
+          st.textContent = 'Lỗi kết nối: ' + err;
+        }
+      }
+
       async function genAI() {
         const name = document.getElementById('dealName').value;
         if (!name) return alert('Nhập tên sản phẩm trước!');
@@ -759,6 +879,17 @@ def admin():
           alert(j.error || 'Lỗi AI');
         }
       }
+
+      (function() {
+        if (location.hash && location.hash.startsWith('#quick=')) {
+          try {
+            const raw = decodeURIComponent(location.hash.slice(7));
+            const obj = JSON.parse(raw);
+            fillFormData(obj);
+            document.getElementById('quickShopeeInput').value = obj.raw_text || '';
+          } catch (e) {}
+        }
+      })();
     </script>
     <hr>
     <h3>Danh sách Deal ({{ enriched|length }})</h3>
