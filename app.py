@@ -62,7 +62,7 @@ mail = Mail(app)
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-AI_MODEL = "gemini-2.5-flash"
+AI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 _AI_SEARCH_CACHE = {}
 _AI_CACHE_TTL = 180
